@@ -1,0 +1,17 @@
+[component]
+name = "SigmaOS-groups"
+tier = 2
+stability = "stable"
+language = "rust"
+license = "GPL-3.0-or-later"
+description = "groups(1)-compatible user/group identity tool"
+upstream = []
+
+[contract]
+provides = ["groups"]
+depends_on = []
+
+[maturity]
+status = "Implemented"
+test_evidence = "groups integration tests green"
+next_milestone = "Maintained"
