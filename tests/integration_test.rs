@@ -1,4 +1,3 @@
-use pretty_assertions::assert_eq;
 use sigmaos_groups::{groups_of_current, groups_of_user};
 
 #[test]
