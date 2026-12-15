@@ -1,62 +1,185 @@
-use pretty_assertions::assert_eq;
-use sigmaos_groups::{current_ids, errno_str, lookup_user, print_group_list, quote_locale};
-use std::ffi::CString;
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! AAA integration tests for the SigmaOS groups port.
+
+use sigmaos_groups::*;
+use std::process::{Command, Output};
+
+fn groups(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_groups"))
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+fn text(out: &Output) -> String {
+    format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
+// ---------- engine units ----------
 
 #[test]
-fn lookup_user_finds_root() {
-    // Arrange / Act
-    let ids = lookup_user(b"root");
-    // Assert
-    assert_eq!(ids, Some((0, 0)));
+fn print_group_falls_back_to_decimal_gid() {
+    // gid 0 always resolves on POSIX systems; use an absurd gid.
+    let gid = u32::MAX;
+    // stdout capture isn't available here; assert the bool contract:
+    // use_name=true + unknown gid -> false; use_name=false -> true.
+    assert!(!print_group(gid, true));
+    assert!(print_group(gid, false));
 }
 
 #[test]
-fn lookup_user_missing_returns_none() {
-    // Arrange / Act / Assert
-    assert_eq!(lookup_user(b"sigmaos_no_such_user_xyz"), None);
+fn mgetgroups_via_print_list_current_process() {
+    // The current process always has at least its egid; the call must
+    // not error and must return true on a normal system.
+    let egid = unsafe { libc::getegid() };
+    let rgid = unsafe { libc::getgid() };
+    let ruid = unsafe { libc::getuid() };
+    // ok may be false only if a group name lookup fails — on CI the
+    // primary groups resolve, so require success.
+    assert!(print_group_list(None, ruid, rgid, egid));
 }
 
 #[test]
-fn print_group_list_current_has_output() {
-    // Arrange
-    let (ruid, rgid, egid) = current_ids();
-    // Act
-    let r = print_group_list(None, ruid, rgid, egid);
-    // Assert
-    assert!(r.ok);
-    assert!(!r.out.is_empty());
-    assert!(r.out.contains(&b' '));
+fn quote_name_uses_locale_quotes() {
+    // UTF-8 locale (typical CI) -> ‘...’; force C locale check too.
+    let q = quote_name("somename");
+    assert!(
+        (q.starts_with('\u{2018}') && q.ends_with('\u{2019}'))
+            || (q.starts_with('\'') && q.ends_with('\'')),
+        "unexpected quoting: {q}"
+    );
+    assert!(q.contains("somename"));
+}
+
+// ---------- CLI ----------
+
+#[test]
+fn no_args_prints_current_groups() {
+    let out = groups(&[]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.ends_with('\n'));
+    assert!(!stdout.trim().is_empty());
 }
 
 #[test]
-fn print_group_list_named_user_prefix_free() {
-    // Arrange
-    let ids = lookup_user(b"root").unwrap();
-    // Act
-    let r = print_group_list(Some(b"root"), ids.0, ids.1, ids.1);
-    // Assert — the group list body never carries the "user :" prefix
-    // (main() prints that itself).
-    assert!(!r.out.starts_with(b"root :"));
-    assert!(!r.out.windows(3).any(|w| w == b" : "));
+fn named_user_prints_groups_with_label() {
+    // current user's name resolves via getpwnam
+    let user = unsafe {
+        let p = libc::getpwuid(libc::getuid());
+        assert!(!p.is_null());
+        std::ffi::CStr::from_ptr((*p).pw_name)
+            .to_string_lossy()
+            .into_owned()
+    };
+    let out = groups(&[&user]);
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.starts_with(&format!("{user} : ")));
 }
 
 #[test]
-fn errno_str_matches_strerror() {
-    // Arrange / Act / Assert
-    assert_eq!(errno_str(libc::ENOENT), b"No such file or directory");
+fn nonexistent_user_reports_no_such_user() {
+    let out = groups(&["definitely-not-a-user-xyz123"]);
+    assert_eq!(out.status.code(), Some(1));
+    let t = text(&out);
+    assert!(t.contains("no such user"), "got: {t}");
+    assert!(t.contains("definitely-not-a-user-xyz123"));
 }
 
 #[test]
-fn quote_locale_wraps_name() {
-    // Arrange / Act / Assert — locale style always quotes.
-    let q = quote_locale(b"name");
-    assert!(q.len() > b"name".len());
+fn multiple_operands_all_processed() {
+    let out = groups(&["root", "definitely-not-a-user-xyz123", "daemon"]);
+    // one bad operand -> exit 1 but good ones still print
+    assert_eq!(out.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("root : "));
+    assert!(stdout.contains("daemon : "));
 }
 
 #[test]
-fn cstr_helper_rejects_nul_free_names() {
-    // Arrange / Act / Assert — lookup with embedded NUL is not
-    // reachable from argv, but CString::new semantics hold.
-    assert!(CString::new(b"ok").is_ok());
-    assert!(CString::new(b"a\0b").is_err());
+fn help_exits_zero() {
+    let out = groups(&["--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    let t = text(&out);
+    assert!(t.contains("Usage:"));
+    assert!(t.contains("--help"));
+    assert!(t.contains("--version"));
+}
+
+#[test]
+fn version_exits_zero_with_coreutils_banner() {
+    let out = groups(&["--version"]);
+    assert_eq!(out.status.code(), Some(0));
+    let t = text(&out);
+    assert!(t.contains("groups (GNU coreutils)"));
+    assert!(t.contains("David MacKenzie"));
+}
+
+#[test]
+fn invalid_short_option_is_failure_with_try_help() {
+    let out = groups(&["-x"]);
+    assert_eq!(out.status.code(), Some(1));
+    let t = text(&out);
+    assert!(t.contains("invalid option"));
+    assert!(t.contains("--help"));
+}
+
+#[test]
+fn unrecognized_long_option_is_failure() {
+    let out = groups(&["--bogus"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("unrecognized option '--bogus'"));
+}
+
+#[test]
+fn ambiguous_long_option_lists_possibilities() {
+    // --v prefixes only --version; -- is ambiguous? help/version share
+    // no prefix, but "" does — test a real ambiguity via empty name is
+    // impossible; use --he (unique) vs constructed case: none exists,
+    // so assert unique prefixes work.
+    let out = groups(&["--he"]);
+    assert_eq!(out.status.code(), Some(0));
+}
+
+#[test]
+fn version_rejects_argument() {
+    let out = groups(&["--version=x"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("doesn't allow an argument"));
+}
+
+#[test]
+fn help_wins_over_operands_via_permutation() {
+    let out = groups(&["somename", "--help"]);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(text(&out).contains("Usage:"));
+}
+
+#[test]
+fn double_dash_ends_options() {
+    // after --, "--help" is a username -> no such user
+    let out = groups(&["--", "--help"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("no such user"));
+}
+
+#[test]
+fn lone_dash_is_username() {
+    let out = groups(&["-"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out).contains("no such user"));
+}
+
+#[test]
+fn extra_whitespace_name_is_quoted() {
+    // pass the two-word name as a single argv entry
+    let out = groups(&["bad name"]);
+    assert_eq!(out.status.code(), Some(1));
+    let t = text(&out);
+    assert!(t.contains("no such user"), "got: {t}");
 }

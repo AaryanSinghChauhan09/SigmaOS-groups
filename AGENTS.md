@@ -5,22 +5,27 @@
 ```sh
 cargo build
 cargo test
-cargo clippy -- -D warnings
+cargo clippy --all-targets -- -D warnings
 cargo fmt --check
 ```
 
 ## Rules
 
-- No unsafe code (`#![forbid(unsafe_code)]`).
-- No hardcoded secrets — env vars or secret manager only.
 - GPL-3.0-or-later. SigmaOS identity only; no upstream project references.
-- Single `main` branch; feature branches only for work needing tests.
-- Tests follow AAA pattern.
+- No hardcoded secrets — env vars or secret manager only.
+- Single `main` branch; tests follow AAA pattern.
 - Component manifest: `COMPONENT.toml`. Interconnect: `tools-sigmaos.sh`.
 - NO DEMO & NO STUB — real working code only.
 - Fidelity target: byte-identical observable behaviour vs the reference
   tool where applicable.
+- `unsafe` is confined to FFI blocks (getpwuid/getpwnam, getgrgid,
+  getgrouplist/getgroups, setlocale/nl_langinfo).
 
 ## Component notes
 
-- groups(1)-compatible user/group identity tool
+- groups(1)-compatible group membership tool (GNU coreutils 9.4):
+  permuting getopt_long with empty optstring (--help/--version only),
+  per-operand "no such user" with locale_quoting_style (‘...’/’...’
+  via nl_langinfo CODESET), print_group_list rgid/egid/supplementary
+  ordering, mgetgroups getgrouplist growth loop + getgroups fallback
+  with adjacent-duplicate reduction, unknown-gid decimal fallback.

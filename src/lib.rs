@@ -1,745 +1,319 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Faithful port of the GNU groups(1) core: group-list printing
-//! (src/group-list.c print_group/print_group_list), gnulib
-//! mgetgroups/getugroups/getgrouplist group enumeration, NSS
-//! getpwnam/getpwuid/getgrgid lookups, and quotearg locale quoting
-//! for diagnostics.
-#![warn(missing_docs)]
+//! Engine for the SigmaOS `groups` port — faithful to GNU coreutils
+//! groups(1) + lib/group-list.c + lib/mgetgroups.c:
+//! print_group_list / print_group / mgetgroups (getgrouplist path on
+//! glibc) with byte-identical diagnostics.
 
-use std::sync::OnceLock;
+use std::ffi::{CStr, CString};
+use std::os::raw::{c_char, c_int};
 
-// ------------------------------------------------------------------
-// Locale detection (gnulib gettext_quote / MB_CUR_MAX)
-// ------------------------------------------------------------------
+pub const EXIT_FAILURE: i32 = 1;
 
-/// Whether the locale codeset is UTF-8 (single-byte locales get ''
-/// quotes and per-byte isprint checks, like MB_CUR_MAX == 1).
-pub fn is_utf8_locale() -> bool {
-    static UTF8: OnceLock<bool> = OnceLock::new();
-    *UTF8.get_or_init(|| {
-        // SAFETY: one-time locale probe at first use.
-        unsafe {
-            libc::setlocale(libc::LC_ALL, b"\0".as_ptr() as *const libc::c_char);
-            let cs = libc::nl_langinfo(libc::CODESET);
-            if cs.is_null() {
-                return false;
-            }
-            let v = std::ffi::CStr::from_ptr(cs).to_string_lossy();
-            let u = v.to_ascii_uppercase();
-            u.contains("UTF-8") || u.contains("UTF8")
-        }
-    })
+static PROG: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// program_name = argv[0] verbatim (gnulib set_program_name keeps the
+/// full invocation string for diagnostics and usage).
+pub fn set_prog_name(name: &str) {
+    let _ = PROG.set(name.to_string());
 }
 
-fn unibyte_locale() -> bool {
-    !is_utf8_locale()
+fn prog() -> &'static str {
+    PROG.get().map(String::as_str).unwrap_or("groups")
 }
 
-// ------------------------------------------------------------------
-// quotearg: faithful port of quotearg_buffer_restyled for the styles
-// pathchk needs (shell_escape+colon, shell_escape_always, locale).
-// ------------------------------------------------------------------
+// ---------------------------------------------------------------------------
+// FFI (libc passwd/group interfaces)
+// ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq)]
-enum QStyle {
-    /// Resolved shell_always_quoting_style (all shell styles resolve
-    /// to this inside quotearg_buffer_restyled).
-    ShellAlways,
-    /// c_quoting_style (single-quote restyle).
-    CQuote,
-    /// locale_quoting_style.
-    Locale,
+#[allow(non_camel_case_types)]
+pub type gid_t = u32;
+#[allow(non_camel_case_types)]
+pub type uid_t = u32;
+
+#[repr(C)]
+pub struct passwd {
+    pub pw_name: *mut c_char,
+    pub pw_passwd: *mut c_char,
+    pub pw_uid: uid_t,
+    pub pw_gid: gid_t,
+    pub pw_gecos: *mut c_char,
+    pub pw_dir: *mut c_char,
+    pub pw_shell: *mut c_char,
 }
 
-struct QState {
-    out: Vec<u8>,
-    elide: bool,
-    style: QStyle,
-    escaping: bool,
-    pending_shell_escape_end: bool,
-    encountered_single_quote: bool,
-    all_compat: bool,
-    unibyte: bool,
-    qtt_colon: bool,
+#[repr(C)]
+pub struct group {
+    pub gr_name: *mut c_char,
+    pub gr_passwd: *mut c_char,
+    pub gr_gid: gid_t,
+    pub gr_mem: *mut *mut c_char,
 }
 
-impl QState {
-    #[inline]
-    fn store(&mut self, c: u8) {
-        self.out.push(c);
-    }
-
-    /// START_ESC — Err means C `goto force_outer_quoting_style`.
-    fn start_esc(&mut self) -> Result<(), ()> {
-        if self.elide {
-            return Err(());
-        }
-        self.escaping = true;
-        if self.style == QStyle::ShellAlways && !self.pending_shell_escape_end {
-            self.store(b'\'');
-            self.store(b'$');
-            self.store(b'\'');
-            self.pending_shell_escape_end = true;
-        }
-        self.store(b'\\');
-        Ok(())
-    }
-
-    /// END_ESC — runs before every store_c.
-    fn end_esc(&mut self) {
-        if self.pending_shell_escape_end && !self.escaping {
-            self.store(b'\'');
-            self.store(b'\'');
-            self.pending_shell_escape_end = false;
-        }
+mod ffi {
+    use super::*;
+    unsafe extern "C" {
+        pub fn getpwnam(name: *const c_char) -> *mut passwd;
+        pub fn getpwuid(uid: uid_t) -> *mut passwd;
+        pub fn getgrgid(gid: gid_t) -> *mut group;
+        pub fn getgrouplist(
+            user: *const c_char,
+            group: gid_t,
+            groups: *mut gid_t,
+            ngroups: *mut c_int,
+        ) -> c_int;
+        pub fn getgroups(size: c_int, list: *mut gid_t) -> c_int;
+        pub fn strerror(errnum: c_int) -> *mut c_char;
+        pub fn __errno_location() -> *mut c_int;
     }
 }
-
-/// UTF-8 quote marks for locale_quoting_style (gettext_quote fallback).
-fn locale_quotes() -> (&'static [u8], &'static [u8]) {
-    if is_utf8_locale() {
-        ("\u{2018}".as_bytes(), "\u{2019}".as_bytes())
-    } else {
-        (b"'", b"'")
-    }
-}
-
-/// scan one char / multibyte sequence: (length, printable)
-fn scan_mb(arg: &[u8], i: usize, unibyte: bool) -> (usize, bool) {
-    if unibyte {
-        let c = arg[i];
-        return (1, (0x20..=0x7e).contains(&c));
-    }
-    let rest = &arg[i..];
-    match std::str::from_utf8(rest) {
-        Ok(s) => {
-            let ch = s.chars().next().unwrap();
-            (ch.len_utf8(), is_c32print(ch))
-        }
-        Err(e) => {
-            let v = e.valid_up_to();
-            if v > 0 {
-                let ch = std::str::from_utf8(&rest[..v])
-                    .unwrap()
-                    .chars()
-                    .next()
-                    .unwrap();
-                (ch.len_utf8(), is_c32print(ch))
-            } else {
-                (1, false)
-            }
-        }
-    }
-}
-
-extern "C" {
-    /// POSIX iswprint(3); wint_t is u32 on Linux.
-    fn iswprint(wc: u32) -> i32;
-}
-
-/// gnulib c32isprint on glibc/Linux resolves to the system iswprint(3)
-/// under the (already set) locale.
-fn is_c32print(ch: char) -> bool {
-    // SAFETY: iswprint is always safe to call; the locale was set by
-    // is_utf8_locale() before any multibyte scan.
-    unsafe { iswprint(ch as u32) != 0 }
-}
-
-/// Result of one quotearg_buffer_restyled pass: output bytes plus the
-/// state variables that persist across C's `goto process_input`
-/// re-run (pending_shell_escape_end, encountered_single_quote,
-/// all_c_and_shell_quote_compat are declared before the label in
-/// coreutils 9.4's quotearg.c and therefore carry over).
-#[derive(Default)]
-pub struct QResult {
-    out: Vec<u8>,
-    pending_end: bool,
-    all_compat: bool,
-    encountered_sq: bool,
-}
-
-/// One pass of quotearg_buffer_restyled.
-/// `pending0` seeds pending_shell_escape_end (nonzero only on the
-/// C-faithful re-run after the single-quote scan pass).
-/// Err(()) == C `goto force_outer_quoting_style`.
-fn quotearg_pass(
-    arg: &[u8],
-    elide: bool,
-    style: QStyle,
-    qtt_colon: bool,
-    pending0: bool,
-) -> Result<QResult, ()> {
-    let n = arg.len();
-    let (left_quote, right_quote) = if style == QStyle::Locale {
-        locale_quotes()
-    } else {
-        (&b"'"[..], &b"'"[..])
-    };
-    // quote_string: c/shell styles use "'" (shell) or "\"" (c);
-    // locale uses right_quote.
-    let quote_string: &[u8] = match style {
-        QStyle::CQuote => b"\"",
-        QStyle::Locale => right_quote,
-        _ => b"'",
-    };
-    // is_shell: C `quoting_style == shell_always_quoting_style` after
-    // style resolution — true for both ShellAlways and CQuote? No:
-    // CQuote is the literal c_quoting_style, not shell_always.
-    let is_shell = style == QStyle::ShellAlways;
-
-    let mut q = QState {
-        out: Vec::new(),
-        elide,
-        style,
-        escaping: false,
-        pending_shell_escape_end: pending0,
-        encountered_single_quote: false,
-        all_compat: true,
-        unibyte: unibyte_locale(),
-        qtt_colon,
-    };
-
-    // ---- style-resolution switch ----
-    match style {
-        QStyle::CQuote => {
-            if !elide {
-                q.store(b'"');
-            }
-        }
-        QStyle::Locale => {
-            if !elide {
-                for &b in left_quote {
-                    q.store(b);
-                }
-            }
-        }
-        QStyle::ShellAlways => {
-            if !elide {
-                q.store(b'\'');
-            }
-        }
-    }
-
-    let mut i = 0usize;
-    while i < n {
-        q.escaping = false;
-        let mut is_right_quote = false;
-        // backslash_escapes && style != shell_always && quote_string_len
-        // && memeq(arg+i, quote_string)
-        if style != QStyle::ShellAlways
-            && !quote_string.is_empty()
-            && arg[i..].starts_with(quote_string)
-        {
-            if elide {
-                return Err(());
-            }
-            is_right_quote = true;
-        }
-
-        let c = arg[i];
-        let mut compat = false;
-        let mut esc: Option<u8> = None;
-        let mut mb: Option<(usize, bool)> = None;
-        let mut pre: Option<&'static [u8]> = None;
-
-        match c {
-            0 => {
-                q.start_esc()?;
-                if style != QStyle::ShellAlways && i + 1 < n && arg[i + 1].is_ascii_digit() {
-                    q.store(b'0');
-                    q.store(b'0');
-                }
-                // c = '0' → store_c stores '0' after the escape prefix
-                q.end_esc();
-                q.store(b'0');
-                if !compat {
-                    q.all_compat = false;
-                }
-                i += 1;
-                continue;
-            }
-            b'?' => {
-                // trigraph split only for c_quoting_style with
-                // QA_SPLIT_TRIGRAPHS — never set for our callers.
-                if is_shell && elide {
-                    return Err(());
-                }
-            }
-            0x07 => esc = Some(b'a'),
-            0x08 => esc = Some(b'b'),
-            0x0c => esc = Some(b'f'),
-            b'\n' => {
-                if is_shell && elide {
-                    return Err(());
-                }
-                esc = Some(b'n');
-            }
-            b'\r' => {
-                if is_shell && elide {
-                    return Err(());
-                }
-                esc = Some(b'r');
-            }
-            b'\t' => {
-                if is_shell && elide {
-                    return Err(());
-                }
-                esc = Some(b't');
-            }
-            0x0b => esc = Some(b'v'),
-            b'\\' => {
-                if is_shell {
-                    if elide {
-                        return Err(());
-                    }
-                    // goto store_c: raw backslash
-                } else {
-                    esc = Some(b'\\');
-                }
-            }
-            b'{' | b'}' => {
-                if n == 1 {
-                    // isolated → falls into #/~ group → i==0 →
-                    // space/special group
-                    compat = true;
-                    if is_shell && elide {
-                        return Err(());
-                    }
-                }
-            }
-            b'#' | b'~' => {
-                if i == 0 {
-                    compat = true;
-                    if is_shell && elide {
-                        return Err(());
-                    }
-                }
-            }
-            b' ' => {
-                compat = true;
-                if is_shell && elide {
-                    return Err(());
-                }
-            }
-            b'!' | b'"' | b'$' | b'&' | b'(' | b')' | b'*' | b';' | b'<' | b'=' | b'>' | b'['
-            | b'^' | b'`' | b'|' => {
-                if is_shell && elide {
-                    return Err(());
-                }
-            }
-            b'\'' => {
-                q.encountered_single_quote = true;
-                compat = true;
-                if is_shell {
-                    if elide {
-                        return Err(());
-                    }
-                    pre = Some(b"'\\'");
-                    q.pending_shell_escape_end = false;
-                }
-            }
-            b'%'
-            | b'+'
-            | b','
-            | b'-'
-            | b'.'
-            | b'/'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b']'
-            | b'_'
-            | b'a'..=b'z'
-            | b':' => {
-                compat = true;
-            }
-            _ => {
-                mb = Some(scan_mb(arg, i, q.unibyte));
-            }
-        }
-
-        if let Some((m, printable)) = mb {
-            compat = printable;
-            if 1 < m || (!printable) {
-                // multibyte sequence or unprintable unibyte char
-                let ilim = i + m;
-                let mut j = i;
-                let mut cc = arg[j];
-                loop {
-                    if !printable {
-                        q.start_esc()?;
-                        q.store(b'0' + (cc >> 6));
-                        q.store(b'0' + ((cc >> 3) & 7));
-                        cc = b'0' + (cc & 7);
-                    } else if is_right_quote {
-                        q.store(b'\\');
-                        is_right_quote = false;
-                    }
-                    if ilim <= j + 1 {
-                        break;
-                    }
-                    q.end_esc();
-                    q.store(cc);
-                    j += 1;
-                    cc = arg[j];
-                }
-                q.end_esc();
-                q.store(cc);
-                if !compat {
-                    q.all_compat = false;
-                }
-                i = j + 1;
-                continue;
-            }
-        }
-
-        // quote_these_too escape: consulted when
-        // ((backslash_escapes && style != shell_always) || elide)
-        // && quote_these_too && bit(c).  backslash_escapes and
-        // quote_string_len are always true for our styles; only ':'
-        // is ever flagged.
-        if !is_right_quote && (!is_shell || elide) && q.qtt_colon && c == b':' {
-            q.start_esc()?;
-            q.end_esc();
-            q.store(b':');
-            if !compat {
-                q.all_compat = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if let Some(p) = pre {
-            for &b in p {
-                q.store(b);
-            }
-        }
-        if esc.is_some() {
-            q.start_esc()?;
-        }
-        q.end_esc();
-        q.store(esc.unwrap_or(c));
-        if !compat {
-            q.all_compat = false;
-        }
-        i += 1;
-    }
-
-    if q.out.is_empty() && is_shell && elide {
-        return Err(());
-    }
-
-    // closing quote_string
-    if !elide {
-        for &b in quote_string {
-            q.store(b);
-        }
-    }
-    Ok(QResult {
-        out: q.out,
-        pending_end: q.pending_shell_escape_end,
-        all_compat: q.all_compat,
-        encountered_sq: q.encountered_single_quote,
-    })
-}
-
-/// Non-elide shell_always pass with the C-faithful single-quote
-/// handling: a scan pass detects whether every character is compatible
-/// with both C and shell quoting; if so the result is restyled to
-/// c_quoting_style, otherwise the pass re-runs with
-/// pending_shell_escape_end carried over from the scan.
-fn quotearg_shell_full(arg: &[u8], qtt_colon: bool) -> Vec<u8> {
-    let r = quotearg_pass(arg, false, QStyle::ShellAlways, qtt_colon, false).unwrap_or_default();
-    if !r.encountered_sq {
-        return r.out;
-    }
-    if r.all_compat {
-        return quotearg_pass(arg, false, QStyle::CQuote, qtt_colon, false)
-            .map(|x| x.out)
-            .unwrap_or_default();
-    }
-    quotearg_pass(arg, false, QStyle::ShellAlways, qtt_colon, r.pending_end)
-        .map(|x| x.out)
-        .unwrap_or_default()
-}
-
-/// quotef(): shell-escape quoting with ':' in quote_these_too.
-/// Used for file-name diagnostics (coreutils quotef).
-pub fn quotef(name: &[u8]) -> Vec<u8> {
-    match quotearg_pass(name, true, QStyle::ShellAlways, true, false) {
-        Ok(v) => v.out,
-        Err(()) => quotearg_shell_full(name, false),
-    }
-}
-
-/// quoteaf(): shell_escape_always_quoting_style — always '…' quoted,
-/// restyled to "…" when a single quote is the only problem.
-pub fn quoteaf(name: &[u8]) -> Vec<u8> {
-    quotearg_shell_full(name, false)
-}
-
-/// quote(): locale_quoting_style — always quoted, C-style escapes.
-pub fn quote_locale(name: &[u8]) -> Vec<u8> {
-    quotearg_pass(name, false, QStyle::Locale, false, false)
-        .map(|x| x.out)
-        .unwrap_or_default()
-}
-/// Mirrors gnulib `emit_ancillary_info`: returns true when the
-/// effective LC_MESSAGES locale name starts with "en_" (English
-/// locales suppress the --help translation-bugs line). Applies
-/// `setlocale(LC_ALL, "")` first, like `initialize_main`.
-pub fn lc_messages_is_en() -> bool {
-    // SAFETY: setlocale with valid category and ""/NULL pointers is
-    // always safe; the returned pointer is a static C string.
-    unsafe {
-        libc::setlocale(libc::LC_ALL, b"\0".as_ptr().cast());
-        let p = libc::setlocale(libc::LC_MESSAGES, std::ptr::null());
-        if p.is_null() {
-            return false;
-        }
-        std::ffi::CStr::from_ptr(p).to_bytes().starts_with(b"en_")
-    }
-}
-
-use std::ffi::CStr;
 
 fn errno() -> i32 {
-    // SAFETY: __errno_location is always available on Linux/glibc.
-    unsafe { *libc::__errno_location() }
+    unsafe { *ffi::__errno_location() }
 }
 
-/// strerror(3) text for `errno`, matching error(3) output.
-pub fn errno_str(e: i32) -> Vec<u8> {
-    // SAFETY: strerror returns a pointer to a static C string.
+fn strerror(e: i32) -> String {
     unsafe {
-        let p = libc::strerror(e);
+        let p = ffi::strerror(e);
         if p.is_null() {
-            Vec::new()
+            String::new()
         } else {
-            CStr::from_ptr(p).to_bytes().to_vec()
+            CStr::from_ptr(p).to_string_lossy().into_owned()
         }
     }
 }
 
-fn c_str(bytes: &[u8]) -> std::ffi::CString {
-    std::ffi::CString::new(bytes).expect("argv strings cannot contain NUL")
-}
-
-/// Copy a possibly-null C string into owned bytes.
-unsafe fn cstr_bytes(p: *const libc::c_char) -> Option<Vec<u8>> {
+fn cstr_opt(p: *const c_char) -> Option<String> {
     if p.is_null() {
         None
     } else {
-        Some(CStr::from_ptr(p).to_bytes().to_vec())
+        Some(unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned())
     }
 }
 
-/// Result of one print_group_list pass: stdout bytes, stderr bytes,
-/// and the C `ok` flag.
-pub struct GroupOutcome {
-    /// Bytes written to stdout (no trailing newline — caller adds it).
-    pub out: Vec<u8>,
-    /// Diagnostic lines written to stderr (each \n-terminated).
-    pub err: Vec<u8>,
-    /// C `ok` — false if any lookup failed.
-    pub ok: bool,
-}
-
-/// print_group(gid, use_names=true): append the group name (or the
-/// numeric gid when the name lookup fails) to `out`; on lookup
-/// failure append the C diagnostic to `err` and clear `ok`.
-fn print_group(out: &mut Vec<u8>, err: &mut Vec<u8>, ok: &mut bool, gid: libc::gid_t) {
-    // SAFETY: getgrgid returns a pointer to static storage or null.
-    let grp = unsafe { libc::getgrgid(gid) };
-    let name = if grp.is_null() {
-        err.extend_from_slice(b"cannot find name for group ID ");
-        err.extend_from_slice(gid.to_string().as_bytes());
-        err.push(b'\n');
-        *ok = false;
+/// xgetpwnam: getpwnam wrapper (static storage, used immediately).
+pub fn xgetpwnam(name: &str) -> Option<(uid_t, gid_t)> {
+    let c = CString::new(name).ok()?;
+    let p = unsafe { ffi::getpwnam(c.as_ptr()) };
+    if p.is_null() {
         None
     } else {
-        // SAFETY: grp->gr_name is a valid C string.
-        unsafe { cstr_bytes((*grp).gr_name) }
-    };
-    match name {
-        Some(n) => out.extend_from_slice(&n),
-        None => out.extend_from_slice(gid.to_string().as_bytes()),
+        unsafe { Some(((*p).pw_uid, (*p).pw_gid)) }
     }
 }
 
-/// mgetgroups for the current process (username == NULL):
-/// getgroups(2) supplementary list with `gid` (egid) prepended,
-/// then the C pairwise-dedup pass. Returns gids or errno.
-fn mgetgroups_self(gid: libc::gid_t) -> Result<Vec<libc::gid_t>, i32> {
-    // SAFETY: getgroups with NULL buf returns the count.
-    let ng = unsafe { libc::getgroups(0, std::ptr::null_mut()) };
-    if ng < 0 {
-        let e = errno();
-        if e == libc::ENOSYS {
-            // No supplemental group support: report just `gid`.
-            return if gid != u32::MAX {
-                Ok(vec![gid])
+/// getpwuid wrapper -> (name, uid, gid) or None.
+pub fn getpwuid(uid: uid_t) -> Option<(String, uid_t, gid_t)> {
+    let p = unsafe { ffi::getpwuid(uid) };
+    if p.is_null() {
+        None
+    } else {
+        unsafe { Some((cstr_opt((*p).pw_name)?, (*p).pw_uid, (*p).pw_gid)) }
+    }
+}
+
+/// getgrgid -> group name or None.
+pub fn getgrgid_name(gid: gid_t) -> Option<String> {
+    let g = unsafe { ffi::getgrgid(gid) };
+    if g.is_null() {
+        None
+    } else {
+        unsafe { cstr_opt((*g).gr_name) }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// mgetgroups (glibc getgrouplist path + getgroups fallback)
+// ---------------------------------------------------------------------------
+
+/// mgetgroups(username, gid) -> Vec<gid_t> or errno on failure.
+/// Faithful to lib/mgetgroups.c with HAVE_GETGROUPLIST.
+fn mgetgroups(username: Option<&str>, gid: gid_t) -> Result<Vec<gid_t>, i32> {
+    if let Some(user) = username {
+        // getgrouplist loop: start 10, grow on -1 with unchanged max
+        let user_c = CString::new(user).map_err(|_| 22)?; // EINVAL-ish; can't happen
+        let mut max: c_int = 10;
+        let mut g: Vec<gid_t> = vec![0; max as usize];
+        loop {
+            let last = max;
+            let mut n = max;
+            let ng = unsafe { ffi::getgrouplist(user_c.as_ptr(), gid, g.as_mut_ptr(), &mut n) };
+            if ng < 0 && n == last {
+                max *= 2;
             } else {
-                Ok(Vec::new())
-            };
-        }
-        return Err(e);
-    }
-    let mut max_n = ng as usize;
-    if max_n == 0 || gid != u32::MAX {
-        max_n += 1;
-    }
-    let mut g: Vec<libc::gid_t> = vec![0; max_n];
-    let n = if gid != u32::MAX {
-        // SAFETY: buffer is large enough per the count above.
-        let r = unsafe { libc::getgroups((max_n - 1) as libc::c_int, g[1..].as_mut_ptr()) };
-        if r < 0 {
-            return Err(errno());
-        }
-        g[0] = gid;
-        r as usize + 1
-    } else {
-        // SAFETY: buffer sized to the earlier count.
-        let r = unsafe { libc::getgroups(max_n as libc::c_int, g.as_mut_ptr()) };
-        if r < 0 {
-            return Err(errno());
-        }
-        r as usize
-    };
-    let mut groups = g[..n].to_vec();
-    // C dedup: drop entries equal to the first element or to the
-    // last-written element.
-    if groups.len() > 1 {
-        let first = groups[0];
-        let mut out: Vec<libc::gid_t> = vec![groups[0]];
-        for &x in &groups[1..] {
-            if x == first || x == *out.last().unwrap() {
-                continue;
+                max = n;
             }
-            out.push(x);
+            if max < 0 {
+                return Err(errno());
+            }
+            g.resize(max as usize, 0);
+            if ng >= 0 {
+                g.truncate(max as usize);
+                return dedup_adjacent(g);
+            }
         }
-        groups = out;
     }
-    Ok(groups)
+    // getgroups path
+    unsafe {
+        let count = ffi::getgroups(0, std::ptr::null_mut());
+        if count < 0 {
+            let e = errno();
+            if e == 38 {
+                // ENOSYS: no supplemental group support -> [gid]
+                if gid != u32::MAX {
+                    return Ok(vec![gid]);
+                }
+                return Ok(vec![]);
+            }
+            return Err(e);
+        }
+        let mut max_n = count as usize;
+        if max_n == 0 || gid != u32::MAX {
+            max_n += 1;
+        }
+        let mut g: Vec<gid_t> = vec![0; max_n];
+        let skip = if gid != u32::MAX { 1 } else { 0 };
+        let ng = ffi::getgroups((max_n - skip) as c_int, g[skip..].as_mut_ptr());
+        if ng < 0 {
+            return Err(errno());
+        }
+        let mut ng = ng as usize;
+        if gid != u32::MAX {
+            g[0] = gid;
+            ng += 1;
+        }
+        g.truncate(ng);
+        dedup_adjacent(g)
+    }
 }
 
-/// getgrouplist(3) wrapper with buffer growth, mirroring the
-/// HAVE_GETGROUPLIST branch of mgetgroups. Returns gids or errno.
-fn mgetgroups_user(name: &[u8], gid: libc::gid_t) -> Result<Vec<libc::gid_t>, i32> {
-    let cname = c_str(name);
-    let mut max_n: libc::c_int = 10; // N_GROUPS_INIT
-    let mut g: Vec<libc::gid_t> = vec![0; max_n as usize];
-    loop {
-        let last_max = max_n;
-        // SAFETY: `g` has `max_n` elements of gid_t; getgrouplist
-        // updates `max_n` to the required count.
-        let ng = unsafe { libc::getgrouplist(cname.as_ptr(), gid, g.as_mut_ptr(), &mut max_n) };
-        if ng < 0 && last_max == max_n {
-            max_n *= 2;
+/// mgetgroups duplicate-reduction pass (verbatim algorithm).
+fn dedup_adjacent(mut g: Vec<gid_t>) -> Result<Vec<gid_t>, i32> {
+    if g.len() > 1 {
+        let first = g[0];
+        let mut out: Vec<gid_t> = Vec::with_capacity(g.len());
+        out.push(g[0]);
+        let mut ng = g.len();
+        for &v in g[1..].iter() {
+            if v == first || v == *out.last().unwrap() {
+                ng -= 1;
+            } else {
+                out.push(v);
+            }
         }
-        if max_n < 0 || max_n as usize > isize::MAX as usize / 4 {
-            return Err(libc::ENOMEM);
-        }
-        if ng >= 0 {
-            // Return `max_n` entries like the C code.
-            g.truncate(max_n as usize);
-            return Ok(g);
-        }
-        g = vec![0; max_n as usize];
+        let _ = ng;
+        g = out;
     }
+    Ok(g)
 }
 
-/// xgetgroups: username=None → self groups; Some(name) → group db.
-fn xgetgroups(username: Option<&[u8]>, gid: libc::gid_t) -> Result<Vec<libc::gid_t>, i32> {
-    match username {
-        Some(n) => mgetgroups_user(n, gid),
-        None => mgetgroups_self(gid),
-    }
+// ---------------------------------------------------------------------------
+// print_group / print_group_list
+// ---------------------------------------------------------------------------
+
+fn gidtostr(gid: gid_t) -> String {
+    gid.to_string()
 }
 
-/// print_group_list(username, ruid, rgid, egid, use_names=true,
-/// delim=' ') — faithful to src/group-list.c.
-pub fn print_group_list(
-    username: Option<&[u8]>,
-    ruid: u32,
-    rgid: libc::gid_t,
-    egid: libc::gid_t,
-) -> GroupOutcome {
-    let mut out = Vec::new();
-    let mut err = Vec::new();
+/// print_group(): name via getgrgid, else decimal gid + diagnostic.
+/// Returns false when the name lookup failed.
+pub fn print_group(gid: gid_t, use_name: bool) -> bool {
+    let mut s: Option<String> = None;
+    if use_name {
+        match getgrgid_name(gid) {
+            Some(name) => s = Some(name),
+            None => {
+                eprintln!("{}: cannot find name for group ID {gid}", prog());
+            }
+        }
+    }
+    let ok = s.is_some() || !use_name;
+    let out = s.unwrap_or_else(|| gidtostr(gid));
+    print!("{out}");
+    ok
+}
+
+/// print_group_list(username, ruid, rgid, egid, use_names, delim=' ')
+pub fn print_group_list(username: Option<&str>, ruid: uid_t, rgid: gid_t, egid: gid_t) -> bool {
     let mut ok = true;
-
-    // pwd = getpwuid(ruid) only when a username was given.
-    let pwd_gid = if username.is_some() {
-        // SAFETY: getpwuid returns static storage or null.
-        let pwd = unsafe { libc::getpwuid(ruid) };
-        if pwd.is_null() {
-            ok = false;
-            None
-        } else {
-            // SAFETY: valid passwd pointer.
-            Some(unsafe { (*pwd).pw_gid })
+    // when username given: pwd = getpwuid(ruid); failure -> ok=false
+    // (pwd only supplies pw_gid for xgetgroups, which equals rgid anyway
+    //  since caller sets rgid=egid=pw_gid — but keep the lookup for parity)
+    let _pwd_gid = if username.is_some() {
+        match getpwuid(ruid) {
+            Some((_, _, g)) => Some(g),
+            None => {
+                ok = false;
+                None
+            }
         }
     } else {
         None
     };
 
-    print_group(&mut out, &mut err, &mut ok, rgid);
+    if !print_group(rgid, true) {
+        ok = false;
+    }
     if egid != rgid {
-        out.push(b' ');
-        print_group(&mut out, &mut err, &mut ok, egid);
+        print!(" ");
+        if !print_group(egid, true) {
+            ok = false;
+        }
     }
 
-    let gid_arg = pwd_gid.unwrap_or(egid);
-    match xgetgroups(username, gid_arg) {
+    let gid_arg = _pwd_gid.unwrap_or(egid);
+    match mgetgroups(username, gid_arg) {
         Err(e) => {
-            match username {
-                Some(n) => {
-                    err.extend_from_slice(b"failed to get groups for user ");
-                    err.extend_from_slice(&quote_locale(n));
-                    err.extend_from_slice(b": ");
-                    err.extend_from_slice(&errno_str(e));
-                    err.push(b'\n');
-                }
-                None => {
-                    err.extend_from_slice(b"failed to get groups for the current process: ");
-                    err.extend_from_slice(&errno_str(e));
-                    err.push(b'\n');
-                }
+            if let Some(u) = username {
+                eprintln!(
+                    "{}: failed to get groups for user {}: {}",
+                    prog(),
+                    quote_name(u),
+                    strerror(e)
+                );
+            } else {
+                eprintln!(
+                    "{}: failed to get groups for the current process: {}",
+                    prog(),
+                    strerror(e)
+                );
             }
-            return GroupOutcome {
-                out,
-                err,
-                ok: false,
-            };
+            return false;
         }
         Ok(groups) => {
-            for g in groups {
+            for &g in &groups {
                 if g != rgid && g != egid {
-                    out.push(b' ');
-                    print_group(&mut out, &mut err, &mut ok, g);
+                    print!(" ");
+                    if !print_group(g, true) {
+                        ok = false;
+                    }
                 }
             }
         }
     }
-    GroupOutcome { out, err, ok }
+    ok
 }
 
-/// getpwnam(3): return (pw_uid, pw_gid) for `name`, or None.
-pub fn lookup_user(name: &[u8]) -> Option<(u32, libc::gid_t)> {
-    let c = c_str(name);
-    // SAFETY: getpwnam returns a pointer to static storage or null.
-    unsafe {
-        let p = libc::getpwnam(c.as_ptr());
-        if p.is_null() {
-            None
-        } else {
-            Some(((*p).pw_uid, (*p).pw_gid))
-        }
+/// quote() -> quotearg locale_quoting_style: ALWAYS wraps the name in
+/// the locale's quote characters — ‘...’ under a UTF-8 locale,
+/// '...' under C/POSIX. No inner escaping.
+pub fn quote_name(s: &str) -> String {
+    if utf8_locale() {
+        format!("\u{2018}{s}\u{2019}")
+    } else {
+        format!("'{s}'")
     }
 }
 
-/// (getuid, getgid, getegid) for the current process.
-pub fn current_ids() -> (u32, libc::gid_t, libc::gid_t) {
-    // SAFETY: plain id syscalls.
-    unsafe { (libc::getuid(), libc::getgid(), libc::getegid()) }
+fn utf8_locale() -> bool {
+    // nl_langinfo(CODESET) after setlocale(LC_CTYPE, "") — resolves
+    // alias locales (e.g. LANG=en_IN -> UTF-8) like the reference.
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        let cs = libc::nl_langinfo(libc::CODESET);
+        if cs.is_null() {
+            return false;
+        }
+        let s = std::ffi::CStr::from_ptr(cs).to_bytes();
+        s.eq_ignore_ascii_case(b"UTF-8") || s.eq_ignore_ascii_case(b"UTF8")
+    }
 }

@@ -7,18 +7,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 ## Current working status
 
 - **Component:** SigmaOS-groups
-- **Description:** groups(1)-compatible user/group identity tool
-- **Implementation:** Rust crate — 2 source file(s), ~169 LOC
+- **Description:** groups(1)-compatible group membership printer
+- **Implementation:** Rust crate — `src/lib.rs` + `src/main.rs`
 - **Language:** rust · **Maturity:** Implemented
-- **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** docs: add current working and connection status (2026-12-12)
-- **Working tree:** clean
+- **Tests:** `tests/` present · **CI workflows:** `component-ci.yml`
+- **Working tree:** clean (pending first commit)
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-groups.git
-- **Unpushed commits:** 0
-- **Registry:** declared in COMPONENTS.toml
+- **Registry:** pending
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** groups
 - **Depends on:** —
@@ -31,15 +29,11 @@ Fleet-wide rules (apply to every change in this repo):
 
 - SigmaOS-native code and docs only — no upstream project references;
   GPL-3.0-or-later; SigmaOS identity.
-- `#![forbid(unsafe_code)]` at crate root (kernel/MM/driver modules excepted).
+- `unsafe` confined to FFI blocks (getpwuid/getpwnam, getgrgid,
+  getgrouplist/getgroups, setlocale/nl_langinfo).
 - NO DEMO & NO STUB — real working code only; every change must build and
-  pass tests before commit.
-- AAA test pattern; run `cargo build`, `cargo test`,
-  `cargo clippy -- -D warnings`, `cargo fmt` (or the repo's equivalent
-  gates) before committing.
-- Keep `COMPONENT.toml`, `README.md` (`## See Also`), `tools-sigmaos.sh`,
-  and `AGENTS.md` truthful and current.
-- Single `main` branch; feature branches only for work needing tests.
-- Never commit secrets/keys/tokens — env vars or a secret manager only.
-- Component docs live in the GitHub Wiki; this file is generated status,
-  not prose documentation.
+  pass tests (AAA pattern).
+- Fail-fast errors; secure defaults; least privilege.
+- Single `main` branch per repository.
+- Keep `COMPONENT.toml`, `README.md`, `STATUS.md`, and `tools-sigmaos.sh`
+  up to date.

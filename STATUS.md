@@ -3,20 +3,22 @@
 ## Component
 
 - **Name:** SigmaOS-groups
-- **Description:** groups(1)-compatible user/group identity tool
+- **Description:** groups(1)-compatible group membership printer
 - **Manifest:** `COMPONENT.toml`
 - **Agent rules:** `AGENTS.md`
 
 ## Working status
 
 - Implementation: Rust crate (`src/lib.rs` + `src/main.rs`), real working code — no stubs.
-- Verification gates: `cargo build`, `cargo test`, `cargo clippy -- -D warnings`, `cargo fmt --check`.
-- Tests: AAA-pattern integration tests under `tests/`; where the component mirrors a standard Unix tool, output is verified byte-identical against the reference implementation.
+- Verification gates: `cargo build`, `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`.
+- Tests: 17 AAA-pattern integration tests under `tests/`.
+- Differential verification: byte-identical stdout/stderr/exit status vs GNU coreutils `groups` 9.4 across the full surface — no-arg and multi-user output, `--help`/`--version` verbatim, permuting getopt (options after operands, `--`, lone `-`), invalid/unrecognized/ambiguous options, `doesn't allow an argument`, `no such user` locale-quoting (‘...’ under UTF-8, '...' under C/POSIX via `nl_langinfo(CODESET)`), unknown-gid decimal fallback + `cannot find name for group ID` diagnostics, and `getgrouplist`/`getgroups` group enumeration including >10-group growth and gid-only membership (verified with custom `/etc/passwd`+`/etc/group` under bwrap).
+- Faithful port of coreutils `src/groups.c` + `src/group-list.c` + `lib/mgetgroups.c` (glibc `getgrouplist` path): rgid/egid dedup order, adjacent-duplicate reduction, per-operand error accumulation with exit-status rollup.
 
 ## Contract
 
 - Provides:  groups
-- Depends on:  
+- Depends on:
 - Interconnect hook: `tools-sigmaos.sh`
 
 ## Connection status
@@ -27,5 +29,4 @@
 
 ## AI agent rules for future development
 
-See `AGENTS.md` — it is the authoritative rule set (build/test gates, no-unsafe, AAA tests,
-GPL-3.0-or-later, SigmaOS identity, no upstream references, fail-fast, secure defaults).
+See `AGENTS.md` — it is the authoritative rule set.

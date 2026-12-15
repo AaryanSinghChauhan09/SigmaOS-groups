@@ -4,7 +4,7 @@ tier = 2
 stability = "stable"
 language = "rust"
 license = "GPL-3.0-or-later"
-description = "groups(1)-compatible user/group identity tool"
+description = "groups(1)-compatible group membership printer"
 upstream = []
 
 [contract]
@@ -13,5 +13,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "groups integration tests green"
+test_evidence = "cargo test"
 next_milestone = "Maintained"
