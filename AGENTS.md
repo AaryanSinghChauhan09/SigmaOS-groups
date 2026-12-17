@@ -29,3 +29,7 @@ cargo fmt --check
   via nl_langinfo CODESET), print_group_list rgid/egid/supplementary
   ordering, mgetgroups getgrouplist growth loop + getgroups fallback
   with adjacent-duplicate reduction, unknown-gid decimal fallback.
+
+## Repository Skill
+
+- Read `.agents/skills/sigmaos-groups-maintenance/SKILL.md` before changing code, tests, manifests, or documentation.
