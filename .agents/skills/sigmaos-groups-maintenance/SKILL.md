@@ -1,6 +1,6 @@
 ---
 name: sigmaos-groups-maintenance
-description: Maintain SigmaOS-groups (system): groups(1)-compatible group membership printer
+description: "Maintain SigmaOS-groups (system): groups(1)-compatible group membership printer"
 ---
 
 # SigmaOS-groups Maintenance & Parity Skill
