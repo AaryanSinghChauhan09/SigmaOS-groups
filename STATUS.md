@@ -17,7 +17,7 @@
 
 ## Contract
 
-- Provides:  groups
+- Provides:  `groups`
 - Depends on:
 - Interconnect hook: `tools-sigmaos.sh`
 
